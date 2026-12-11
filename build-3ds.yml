@@ -1,0 +1,68 @@
+name: Build 3DS
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate the project (unpacks lsw_project.zip if you uploaded it)
+        shell: bash
+        run: |
+          set -e
+          Z=$(find . -name 'lsw_unlocked.zip' -not -path './.git/*' | head -1)
+          [ -n "$Z" ] || Z=$(find . -name 'lsw_project.zip' -not -path './.git/*' | head -1)
+          if [ -n "$Z" ]; then
+            echo "Found $Z - unpacking the whole project from it"
+            command -v unzip >/dev/null || { apt-get update -qq && apt-get install -y -qq unzip; }
+            rm -rf "$RUNNER_TEMP/proj" && mkdir -p "$RUNNER_TEMP/proj" && unzip -q -o "$Z" -d "$RUNNER_TEMP/proj"
+            best=$(dirname "$(find "$RUNNER_TEMP/proj" -name Makefile.3ds | head -1)")
+          else
+            best=""; bestid=""
+            echo "No lsw_project.zip in the repo, looking for loose project folders:"
+            for m in $(find . -name Makefile.3ds -not -path './.git/*'); do
+              d=$(dirname "$m"); id=$(cat "$d/BUILD_ID.txt" 2>/dev/null || echo 0)
+              echo "  $d  build=$id"
+              if [ -z "$best" ] || [[ "$id" > "$bestid" ]]; then best="$d"; bestid="$id"; fi
+            done
+          fi
+          if [ -z "$best" ] || [ ! -f "$best/Makefile.3ds" ]; then echo "::error::NO Makefile.3ds FOUND - upload lsw_project.zip or lsw_unlocked.zip to the repo"; exit 1; fi
+          missing=""
+          for f in source/model_data.h source/model.c source/game.c source/app.c source/render.c source/main_3ds.c source/props.h source/data_gen.c gfx_pngs.tar icon.png BUILD_ID.txt; do [ -f "$best/$f" ] || missing="$missing $f"; done
+          if [ -n "$missing" ]; then echo "::error::Files missing from the project:$missing"; echo "Folder $best contains:"; ls -la "$best" "$best/source" 2>&1 | head -60; exit 1; fi
+          echo "::notice::Building folder '$best' (build id $(cat "$best/BUILD_ID.txt"))"
+          echo "PROJECT_DIR=$best" >> $GITHUB_ENV
+      - name: Install 3DS libraries (with retries)
+        shell: bash
+        run: |
+          if [ -d /opt/devkitpro/libctru ] && [ -d /opt/devkitpro/portlibs/3ds/include ] && command -v tex3ds >/dev/null; then
+            echo "3DS libraries already present"; exit 0
+          fi
+          for i in 1 2 3 4 5 6; do
+            echo "Attempt $i"
+            if dkp-pacman -Sy --noconfirm 3ds-dev; then exit 0; fi
+            sleep $((i * 30))
+          done
+          echo "::error::devkitPro package server kept refusing the download (403). Try again later."
+          exit 1
+      - name: Build the .3dsx
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITARM=/opt/devkitpro/devkitARM
+          set -o pipefail
+          if ! make -f Makefile.3ds -j1 2>&1 | tee build.log; then
+            grep -m 12 -E "error|Error|undefined reference|No such file" build.log | while IFS= read -r l; do echo "::error::${l}"; done
+            exit 1
+          fi
+      - name: Package
+        run: |
+          for f in "$PROJECT_DIR"/*.3dsx; do n=$(basename "$f" .3dsx); mkdir -p "out/3ds/$n"; cp "$f" "out/3ds/$n/$n.3dsx"; done
+          ls -R out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usw-3ds-build
+          path: out/
